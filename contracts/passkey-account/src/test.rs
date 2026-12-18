@@ -3,7 +3,10 @@ extern crate std;
 use super::*;
 use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
 use sha2::{Digest, Sha256};
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::{
+    events::Event,
+    testutils::{Address as _, Events as _, Ledger as _},
+};
 
 fn generate_p256_keypair(env: &Env, seed_byte: u8) -> (SigningKey, BytesN<65>) {
     let mut secret_bytes = [seed_byte; 32];
