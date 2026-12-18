@@ -3,7 +3,8 @@ extern crate std;
 use soroban_sdk::{
     events::Event,
     testutils::{
-        storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
+        storage::{Persistent as _, Temporary as _},
+        Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
     Address, Bytes, BytesN, Env, IntoVal, String, Vec,
 };

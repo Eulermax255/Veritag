@@ -80,7 +80,7 @@ pub struct BrandAdminConfig {
 pub enum BrandAction {
     FreezeBatch(BytesN<32>),
     UnfreezeBatch(BytesN<32>),
-    RecallBatch(BytesN<32>, BytesN<32>),
+    RecallBatch(BytesN<32>, u32, BytesN<32>),
     RegisterServiceCenter(Address),
     RevokeServiceCenter(Address),
     UpdateServiceCenterTier(Address, u32),
