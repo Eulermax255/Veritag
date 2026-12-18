@@ -152,6 +152,7 @@ pub struct RecallInfo {
     pub severity: u32,
     pub notice_hash: BytesN<32>,
     pub recalled_at: u64,
+    pub amended_at: Option<u64>,
 }
 
 #[contracttype]
