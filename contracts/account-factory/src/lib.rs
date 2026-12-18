@@ -16,6 +16,13 @@ pub enum FactoryError {
     InvalidCredentialId = 3,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FactoryDataKey {
@@ -94,6 +101,23 @@ impl AccountFactoryContract {
             .instance()
             .set(&FactoryDataKey::Admin, &new_admin);
         extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Replaces the factory contract executable with an uploaded WASM hash (admin only).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), FactoryError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&FactoryDataKey::Admin)
+            .ok_or(FactoryError::NotInitialized)?;
+        admin.require_auth();
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        ContractUpgraded { new_wasm_hash }.publish(&env);
         Ok(())
     }
 

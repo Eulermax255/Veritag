@@ -4,7 +4,7 @@ pub mod events;
 
 use soroban_sdk::{
     auth::{Context, CustomAccountInterface},
-    contract, contracterror, contractimpl, contracttype,
+    contract, contracterror, contractevent, contractimpl, contracttype,
     crypto::Hash,
     Address, Bytes, BytesN, Env, Vec,
 };
@@ -41,6 +41,13 @@ pub enum AccountError {
     InvalidRpIdHash = 13,
     SignCountNotIncreasing = 14,
     UserNotVerified = 15,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
 }
 
 #[contracttype]
@@ -285,6 +292,18 @@ impl PasskeyAccountContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// Replaces this account contract executable with an uploaded WASM hash (self auth only).
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), AccountError> {
+        env.current_contract_address().require_auth();
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        ContractUpgraded { new_wasm_hash }.publish(&env);
         Ok(())
     }
 

@@ -4,6 +4,13 @@ use crate::types::{BrandAction, ClaimOutcome};
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUpgraded {
+    #[topic]
+    pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrandActionProposed {
     #[topic]
     pub brand: Address,

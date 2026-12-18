@@ -340,6 +340,79 @@ pub fn set_batch_recall_info(
     extend_batch_ttl(env, &key, warranty_months);
 }
 
+// --- Custody Checkpoints ---
+
+pub fn is_custody_actor(env: &Env, brand: &Address, actor: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CustodyActor(brand.clone(), actor.clone()))
+        .unwrap_or(false)
+}
+
+pub fn set_custody_actor(env: &Env, brand: &Address, actor: &Address, active: bool) {
+    let key = DataKey::CustodyActor(brand.clone(), actor.clone());
+    env.storage().persistent().set(&key, &active);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoint_count(env: &Env, brand: &Address, batch_id: &BytesN<32>) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::BatchCheckpointCount(
+            brand.clone(),
+            batch_id.clone(),
+        ))
+        .unwrap_or(0)
+}
+
+pub fn set_batch_checkpoint_count(env: &Env, brand: &Address, batch_id: &BytesN<32>, count: u32) {
+    let key = DataKey::BatchCheckpointCount(brand.clone(), batch_id.clone());
+    env.storage().persistent().set(&key, &count);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoint(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+    index: u32,
+) -> Option<CustodyCheckpoint> {
+    env.storage().persistent().get(&DataKey::BatchCheckpoint(
+        brand.clone(),
+        batch_id.clone(),
+        index,
+    ))
+}
+
+pub fn set_batch_checkpoint(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+    index: u32,
+    checkpoint: &CustodyCheckpoint,
+) {
+    let key = DataKey::BatchCheckpoint(brand.clone(), batch_id.clone(), index);
+    env.storage().persistent().set(&key, checkpoint);
+    extend_persistent_baseline(env, &key);
+}
+
+pub fn get_batch_checkpoints(
+    env: &Env,
+    brand: &Address,
+    batch_id: &BytesN<32>,
+) -> Vec<CustodyCheckpoint> {
+    let count = get_batch_checkpoint_count(env, brand, batch_id);
+    let mut checkpoints = Vec::new(env);
+    let mut index = 0u32;
+    while index < count {
+        if let Some(checkpoint) = get_batch_checkpoint(env, brand, batch_id, index) {
+            checkpoints.push_back(checkpoint);
+        }
+        index = index.saturating_add(1);
+    }
+    checkpoints
+}
+
 // --- Unit ---
 
 pub fn has_unit(env: &Env, unit_id: &BytesN<32>) -> bool {

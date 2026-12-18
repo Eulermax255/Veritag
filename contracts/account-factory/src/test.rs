@@ -260,3 +260,31 @@ fn test_clamp_ttl_respects_network_maximum() {
     );
     assert_eq!(clamp_ttl(&env, 75, 50), (50, 50));
 }
+
+#[test]
+fn test_upgrade_requires_factory_admin_and_emits_event() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let initial_hash = env.deployer().upload_contract_wasm(Bytes::new(&env));
+    let factory_id = env.register(
+        AccountFactoryContract,
+        (admin.clone(), initial_hash.clone()),
+    );
+    let client = AccountFactoryContractClient::new(&env, &factory_id);
+
+    env.set_auths(&[]);
+    assert!(client.try_upgrade(&initial_hash).is_err());
+
+    env.mock_all_auths();
+    client.upgrade(&initial_hash);
+    assert_eq!(
+        env.events().all(),
+        [ContractUpgraded {
+            new_wasm_hash: initial_hash,
+        }
+        .to_xdr(&env, &factory_id)]
+    );
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, admin);
+}

@@ -105,6 +105,16 @@ pub struct BrandActionProposal {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustodyCheckpoint {
+    pub actor: Address,
+    pub checkpoint_type: u32,
+    pub location_hash: BytesN<32>,
+    pub telemetry_hash: BytesN<32>,
+    pub recorded_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCenter {
     /// 1: inspection; 2: repair; 3: full replacement.
     pub tier: u32,
@@ -192,6 +202,8 @@ pub struct Unit {
     pub claims_used: u32,
     pub history_len: u32,
     pub duplicate_attempts: u32,
+    pub hardware_pubkey: Option<BytesN<65>>,
+    pub last_tap_counter: u32,
 }
 
 #[contracttype]
@@ -210,6 +222,8 @@ pub struct UnitView {
     pub history_len: u32,
     pub duplicate_attempts: u32,
     pub batch_recalled: bool,
+    pub hardware_pubkey: Option<BytesN<65>>,
+    pub last_tap_counter: u32,
 }
 
 #[contracttype]
