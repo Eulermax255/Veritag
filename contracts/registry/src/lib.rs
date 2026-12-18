@@ -572,6 +572,7 @@ impl VeritagRegistry {
         unit_count: u64,
         expires_at: Option<u64>,
         metadata_cid: Option<BytesN<32>>,
+        warranty_transfer_policy: WarrantyTransferPolicy,
     ) -> Result<(), RegistryError> {
         Self::require_not_paused(&env)?;
         if unit_count == 0
@@ -619,6 +620,7 @@ impl VeritagRegistry {
             brand: brand.clone(),
             merkle_root: merkle_root.clone(),
             warranty_months,
+            warranty_transfer_policy,
             max_transfers: None,
             max_claims: None,
             product_meta_hash,
@@ -1104,7 +1106,7 @@ impl VeritagRegistry {
         Ok(())
     }
 
-    /// Redeems a one-time transfer code to transfer ownership and remaining warranty to `new_owner`.
+    /// Redeems a one-time transfer code to transfer ownership and apply the batch warranty policy.
     pub fn redeem_transfer(
         env: Env,
         unit_id: BytesN<32>,
@@ -1115,13 +1117,14 @@ impl VeritagRegistry {
         new_owner.require_auth();
 
         let mut unit = storage::get_unit(&env, &unit_id).ok_or(RegistryError::UnitNotFound)?;
-        Self::ensure_unit_operational(&env, &unit)?;
+        let batch = Self::ensure_unit_operational(&env, &unit)?;
         // A brand may have lowered the cap since the owner created this offer.
         Self::ensure_transfer_limit(&env, &unit)?;
 
+        let now = env.ledger().timestamp();
         let offer =
             storage::get_offer(&env, &unit_id).ok_or(RegistryError::TransferOfferNotFound)?;
-        if env.ledger().timestamp() > offer.expires_at {
+        if now > offer.expires_at {
             return Err(RegistryError::TransferOfferExpired);
         }
 
@@ -1136,7 +1139,21 @@ impl VeritagRegistry {
             .ok_or(RegistryError::TransferLimitReached)?;
         let previous_owner = unit.owner.clone();
         unit.owner = new_owner.clone();
-        unit.last_transferred_at = env.ledger().timestamp();
+        unit.last_transferred_at = now;
+        unit.transfer_count = unit
+            .transfer_count
+            .checked_add(1)
+            .ok_or(RegistryError::TransferLimitReached)?;
+        match batch.warranty_transfer_policy {
+            WarrantyTransferPolicy::Full => {}
+            WarrantyTransferPolicy::VoidOnResale => {
+                unit.warranty_expiry = now.saturating_sub(1);
+            }
+            WarrantyTransferPolicy::CapRemainingMonths(months) => {
+                let cap = now.saturating_add((months as u64).saturating_mul(SECONDS_PER_MONTH));
+                unit.warranty_expiry = unit.warranty_expiry.min(cap);
+            }
+        }
         unit.history_len = unit.history_len.saturating_add(1);
 
         storage::remove_offer(&env, &unit_id);
