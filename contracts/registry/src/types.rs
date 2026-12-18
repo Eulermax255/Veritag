@@ -123,8 +123,17 @@ pub struct Batch {
     pub created_at: u64,
     pub recalled: bool,
     pub frozen: bool,
+    pub require_commit_reveal: bool,
     pub expires_at: Option<u64>,
     pub status: BatchStatus,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActivationCommitment {
+    pub committer: Address,
+    pub commit_ledger: u32,
+    pub expires_at: u64,
 }
 
 #[contracttype]

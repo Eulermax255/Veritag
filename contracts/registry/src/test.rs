@@ -6,6 +6,7 @@ use soroban_sdk::{
         storage::{Persistent as _, Temporary as _},
         Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
+    xdr::ToXdr,
     Address, Bytes, BytesN, Env, IntoVal, String, Vec,
 };
 
@@ -14,8 +15,8 @@ use crate::{
     merkle::{compute_leaf, hash_pair, sha256_bytes, MAX_PROOF_DEPTH},
     storage::DataKey,
     types::{
-        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus,
-        DEFAULT_MAX_CLAIMS_PER_UNIT, SECONDS_PER_MONTH,
+        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
+        SECONDS_PER_MONTH,
     },
     VeritagRegistry, VeritagRegistryClient,
 };
@@ -76,6 +77,20 @@ impl<'a> TestFixture<'a> {
     fn hash_str(&self, s: &str) -> BytesN<32> {
         let bytes = Bytes::from_slice(&self.env, s.as_bytes());
         sha256_bytes(&self.env, &bytes)
+    }
+
+    fn activation_commitment(
+        &self,
+        committer: &Address,
+        unit_id: &BytesN<32>,
+        secret: &Bytes,
+        salt: &Bytes,
+    ) -> BytesN<32> {
+        let mut payload = committer.clone().to_xdr(&self.env);
+        payload.extend_from_array(&unit_id.to_array());
+        payload.append(secret);
+        payload.append(salt);
+        sha256_bytes(&self.env, &payload)
     }
 
     /// Builds a sorted-pair Merkle tree over `n` synthetic units and returns
@@ -224,6 +239,184 @@ fn test_brand_registration_verification_and_key_rotation() {
 }
 
 #[test]
+fn test_brand_verification_revocation_and_domain_update() {
+    use crate::events::{BrandDomainUpdated, BrandVerificationRevoked};
+
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+
+    let batch_id = f.hash_str("BATCH-DOMAIN-UPDATE");
+    let meta_hash = f.hash_str("META-DOMAIN-UPDATE");
+    let (merkle_root, units) = f.build_sample_batch(1);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &merkle_root,
+        &12,
+        &meta_hash,
+        &1,
+        &None,
+        &None,
+    );
+    let unit_id = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+
+    let empty = String::from_str(&f.env, "");
+    assert_eq!(
+        f.client.try_update_brand_domain(&f.brand, &empty),
+        Err(Ok(RegistryError::InvalidInput))
+    );
+    let oversized = "a".repeat(crate::MAX_DOMAIN_LEN as usize + 1);
+    let oversized_domain = String::from_str(&f.env, &oversized);
+    assert_eq!(
+        f.client
+            .try_update_brand_domain(&f.brand, &oversized_domain),
+        Err(Ok(RegistryError::InvalidInput))
+    );
+
+    let new_domain = String::from_str(&f.env, "updated-brand.example");
+    f.env.mock_auths(&[MockAuth {
+        address: &f.bob,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "update_brand_domain",
+            args: (f.brand.clone(), new_domain.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(f
+        .client
+        .try_update_brand_domain(&f.brand, &new_domain)
+        .is_err());
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.brand,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "update_brand_domain",
+            args: (f.brand.clone(), new_domain.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    f.client.update_brand_domain(&f.brand, &new_domain);
+
+    let record = f.client.get_brand(&f.brand).unwrap();
+    assert_eq!(record.domain, new_domain);
+    assert!(!record.verified);
+    assert_eq!(
+        f.env.events().all(),
+        [BrandDomainUpdated {
+            brand: f.brand.clone(),
+            domain: new_domain.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+
+    let next_batch = f.hash_str("BATCH-AFTER-DOMAIN-UPDATE");
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &next_batch,
+            &merkle_root,
+            &12,
+            &meta_hash,
+            &1,
+            &None,
+            &None
+        ),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(
+        f.client
+            .try_register_service_center(&f.brand, &f.service_center),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().owner, f.alice);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::AuthenticActive);
+    assert!(!verification.brand_verified);
+
+    f.env.mock_all_auths();
+    f.client.verify_brand(&f.brand);
+
+    let reason_hash = f.hash_str("REVOKED-DOMAIN");
+    f.env.mock_auths(&[MockAuth {
+        address: &f.brand,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "revoke_brand_verification",
+            args: (f.brand.clone(), reason_hash.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(f
+        .client
+        .try_revoke_brand_verification(&f.brand, &reason_hash)
+        .is_err());
+
+    f.env.mock_auths(&[MockAuth {
+        address: &f.admin,
+        invoke: &MockAuthInvoke {
+            contract: &f.contract_id,
+            fn_name: "revoke_brand_verification",
+            args: (f.brand.clone(), reason_hash.clone()).into_val(&f.env),
+            sub_invokes: &[],
+        },
+    }]);
+    f.client.revoke_brand_verification(&f.brand, &reason_hash);
+    assert!(!f.client.get_brand(&f.brand).unwrap().verified);
+    assert_eq!(
+        f.env.events().all(),
+        [BrandVerificationRevoked {
+            brand: f.brand.clone(),
+            reason_hash: reason_hash.clone(),
+        }
+        .to_xdr(&f.env, &f.contract_id)]
+    );
+    assert_eq!(
+        f.client.try_commit_batch(
+            &f.brand,
+            &next_batch,
+            &merkle_root,
+            &12,
+            &meta_hash,
+            &1,
+            &None,
+            &None
+        ),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(
+        f.client
+            .try_register_service_center(&f.brand, &f.service_center),
+        Err(Ok(RegistryError::BrandNotVerified))
+    );
+    assert_eq!(f.client.get_unit(&unit_id).unwrap().owner, f.alice);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::AuthenticActive);
+    assert!(!verification.brand_verified);
+
+    f.env.mock_all_auths();
+    let notice_hash = f.hash_str("RECALL-NOTICE");
+    f.client.recall_batch(&f.brand, &batch_id, &1, &notice_hash);
+    let verification =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(verification.status, VerifyStatus::Recalled);
+    assert!(!verification.brand_verified);
+}
+
+#[test]
 fn test_merkle_batch_commit_and_lazy_activation() {
     let f = TestFixture::setup();
     f.setup_verified_brand();
@@ -361,6 +554,115 @@ fn test_merkle_batch_commit_and_lazy_activation() {
     assert_eq!(attempts, 1);
     assert_eq!(f.env.events().all().events().len(), 1);
     assert_eq!(f.client.get_unit(&unit_id).unwrap().duplicate_attempts, 1);
+}
+
+#[test]
+fn test_commit_reveal_activation_prevents_frontrunning_and_premature_reveal() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+
+    let batch_id = f.hash_str("BATCH-COMMIT-REVEAL");
+    let meta_hash = f.hash_str("META-COMMIT-REVEAL");
+    let (merkle_root, units) = f.build_sample_batch(3);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &merkle_root,
+        &12,
+        &meta_hash,
+        &3,
+        &None,
+        &None,
+    );
+    assert!(
+        !f.client
+            .get_batch(&f.brand, &batch_id)
+            .unwrap()
+            .require_commit_reveal
+    );
+    f.client
+        .set_require_commit_reveal(&f.brand, &batch_id, &true);
+    assert!(
+        f.client
+            .get_batch(&f.brand, &batch_id)
+            .unwrap()
+            .require_commit_reveal
+    );
+
+    let (ref serial0, ref secret0, _, ref proof0) = units[0];
+    let unit0 = f.client.compute_unit_id(&f.brand, &batch_id, serial0);
+    assert_eq!(
+        f.client
+            .try_activate(&f.brand, &batch_id, serial0, proof0, secret0, &f.alice),
+        Err(Ok(RegistryError::CommitRevealRequired))
+    );
+
+    let salt0 = Bytes::from_slice(&f.env, b"alice-salt-0");
+    let commitment0 = f.activation_commitment(&f.alice, &unit0, secret0, &salt0);
+    f.client.commit_activation(&f.alice, &commitment0);
+    assert_eq!(
+        f.client.try_commit_activation(&f.alice, &commitment0),
+        Err(Ok(RegistryError::CommitmentAlreadyExists))
+    );
+
+    assert_eq!(
+        f.client
+            .try_reveal_activation(&f.brand, &batch_id, serial0, proof0, secret0, &salt0, &f.alice),
+        Err(Ok(RegistryError::CommitRevealTooEarly))
+    );
+    f.env.ledger().with_mut(|li| li.sequence_number += 1);
+    assert_eq!(
+        f.client
+            .try_reveal_activation(&f.brand, &batch_id, serial0, proof0, secret0, &salt0, &f.alice),
+        Err(Ok(RegistryError::CommitRevealTooEarly))
+    );
+    f.env.ledger().with_mut(|li| li.sequence_number += 1);
+
+    // A frontrunner cannot claim the unit because the commitment is bound to Alice's address.
+    assert_eq!(
+        f.client
+            .try_reveal_activation(&f.brand, &batch_id, serial0, proof0, secret0, &salt0, &f.bob),
+        Err(Ok(RegistryError::CommitmentNotFound))
+    );
+
+    let activated = f.client.reveal_activation(
+        &f.brand, &batch_id, serial0, proof0, secret0, &salt0, &f.alice,
+    );
+    assert_eq!(activated, unit0);
+    assert_eq!(f.client.get_unit(&unit0).unwrap().owner, f.alice);
+    assert_eq!(
+        f.client
+            .try_reveal_activation(&f.brand, &batch_id, serial0, proof0, secret0, &salt0, &f.alice),
+        Err(Ok(RegistryError::CommitmentNotFound))
+    );
+
+    let (ref serial1, ref secret1, _, ref proof1) = units[1];
+    let unit1 = f.client.compute_unit_id(&f.brand, &batch_id, serial1);
+    let salt1 = Bytes::from_slice(&f.env, b"alice-salt-1");
+    let commitment1 = f.activation_commitment(&f.alice, &unit1, secret1, &salt1);
+    f.client.commit_activation(&f.alice, &commitment1);
+    f.env.ledger().with_mut(|li| {
+        li.sequence_number += crate::MIN_COMMIT_DELAY_LEDGERS;
+        li.timestamp += crate::storage::ACTIVATION_COMMITMENT_TTL_SECONDS + 1;
+    });
+    assert_eq!(
+        f.client
+            .try_reveal_activation(&f.brand, &batch_id, serial1, proof1, secret1, &salt1, &f.alice),
+        Err(Ok(RegistryError::CommitmentExpired))
+    );
+
+    // Disabling the per-batch flag restores direct activation for remaining units.
+    f.client
+        .set_require_commit_reveal(&f.brand, &batch_id, &false);
+    let (ref serial2, ref secret2, _, ref proof2) = units[2];
+    let unit2 = f
+        .client
+        .activate(&f.brand, &batch_id, serial2, proof2, secret2, &f.alice);
+    assert_eq!(
+        unit2,
+        f.client.compute_unit_id(&f.brand, &batch_id, serial2)
+    );
+    assert_eq!(f.client.get_unit(&unit2).unwrap().owner, f.alice);
 }
 
 #[test]
