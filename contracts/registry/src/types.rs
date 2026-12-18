@@ -244,6 +244,7 @@ pub enum VerifyStatus {
     Flagged = 3,
     Recalled = 4,
     Retired = 5,
+    InvalidProof = 6,
 }
 
 #[contracttype]
@@ -256,6 +257,8 @@ pub struct VerifyResult {
     pub activated: bool,
     pub warranty_valid: bool,
     pub batch_recalled: bool,
+    pub batch_frozen: bool,
+    pub batch_expired: bool,
     pub owner: Option<Address>,
     pub activated_at: u64,
     pub warranty_expiry: u64,

@@ -784,6 +784,14 @@ fn test_warranty_boundary_and_claims_workflow() {
     // Claim #1 filed and repaired
     let claim1_id = f.client.file_claim(&unit_id, &f.service_center);
     assert_eq!(claim1_id, 1);
+    assert_eq!(
+        f.client.try_file_claim(&unit_id, &f.service_center),
+        Err(Ok(RegistryError::ClaimAlreadyPending))
+    );
+    assert_eq!(
+        f.client.get_claim(&unit_id, &claim1_id).unwrap().outcome,
+        ClaimOutcome::Pending
+    );
 
     let report1 = f.hash_str("report-battery-repaired.pdf");
     assert_eq!(
