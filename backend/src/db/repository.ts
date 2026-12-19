@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import pg from "pg";
@@ -110,6 +111,83 @@ export interface ProvenanceGraph {
   unitId: string;
   nodes: Array<{ id: string; label: string }>;
   edges: ProvenanceEdgeRecord[];
+}
+
+export interface ActivateUnitInput {
+  unit: UnitRecord;
+  txHash: string;
+  ledger: number;
+  createdAt: string;
+  duplicateCaller: string;
+}
+
+export type ActivateUnitResult =
+  | { activated: true; unit: UnitRecord }
+  | { activated: false; unit: UnitRecord; duplicateAttempts: number };
+
+export interface RedeemTransferOfferInput {
+  unitId: string;
+  newOwner: string;
+  codeHash: string;
+  nowSec: number;
+  txHash: string;
+  ledger: number;
+  createdAt: string;
+}
+
+export type RedeemTransferOfferResult =
+  | {
+      ok: true;
+      unitId: string;
+      from: string;
+      to: string;
+      warrantyExpiry: number;
+    }
+  | {
+      ok: false;
+      status: 400 | 404 | 409 | 410;
+      error: string;
+    };
+
+export interface CreateClaimInput {
+  unitId: string;
+  caller: string;
+  serviceCenter: string;
+  nowSec: number;
+  txHash: string;
+  ledger: number;
+  createdAt: string;
+}
+
+export type CreateClaimResult =
+  | { ok: true; unitId: string; claimId: number; outcome: "Pending" }
+  | { ok: false; status: 403 | 404 | 409; error: string };
+
+export interface ResolveClaimInput {
+  unitId: string;
+  claimId: number;
+  caller: string;
+  outcome: "Approved" | "Rejected" | "Repaired" | "Replaced";
+  reportHash: string;
+  resolvedAt: number;
+  txHash: string;
+  ledger: number;
+  createdAt: string;
+}
+
+export type ResolveClaimResult =
+  | {
+      ok: true;
+      unitId: string;
+      claimId: number;
+      outcome: "Approved" | "Rejected" | "Repaired" | "Replaced";
+      reportHash: string;
+      resolvedAt: number;
+    }
+  | { ok: false; status: 403 | 404 | 409; error: string };
+
+function sha256Hex(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 function buildProvenanceGraph(unitId: string, edges: ProvenanceEdgeRecord[]): ProvenanceGraph {
@@ -686,6 +764,12 @@ export class JsonFileRepository extends InMemoryRepository {
       for (const w of (raw.passkeyWallets as PasskeyWalletRecord[] | undefined) ?? []) {
         this.passkeyWallets.set(w.credentialId, w);
       }
+      for (const edge of (raw.provenanceEdges as ProvenanceEdgeRecord[] | undefined) ?? []) {
+        this.provenanceEdges.set(edge.id, edge);
+      }
+      for (const [unitId, count] of (raw.scans as Array<[string, number]> | undefined) ?? []) {
+        this.scans.set(unitId, count);
+      }
     } catch {
       // Ignore corrupt local state on boot
     }
@@ -704,6 +788,8 @@ export class JsonFileRepository extends InMemoryRepository {
       claims: [...this.claims.values()],
       files: [...this.files.values()],
       passkeyWallets: [...this.passkeyWallets.values()],
+      provenanceEdges: [...this.provenanceEdges.values()],
+      scans: [...this.scans.entries()],
     };
     writeFileSync(this.filePath, JSON.stringify(snapshot, null, 2), "utf8");
   }
@@ -749,6 +835,12 @@ export class JsonFileRepository extends InMemoryRepository {
     this.flushToDisk();
   }
 
+  override async recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number> {
+    const count = await super.recordScan(unitId, ipHash, uaHash);
+    this.flushToDisk();
+    return count;
+  }
+
   override async appendEvent(event: UnitEventRecord): Promise<void> {
     await super.appendEvent(event);
     this.flushToDisk();
@@ -777,6 +869,38 @@ export class JsonFileRepository extends InMemoryRepository {
   override async upsertPasskeyWallet(wallet: PasskeyWalletRecord): Promise<void> {
     await super.upsertPasskeyWallet(wallet);
     this.flushToDisk();
+  }
+
+  override async activateUnitAtomically(input: ActivateUnitInput): Promise<ActivateUnitResult> {
+    const result = await super.activateUnitAtomically(input);
+    this.flushToDisk();
+    return result;
+  }
+
+  override async redeemTransferOfferAtomically(
+    input: RedeemTransferOfferInput,
+  ): Promise<RedeemTransferOfferResult> {
+    const result = await super.redeemTransferOfferAtomically(input);
+    if (result.ok) {
+      this.flushToDisk();
+    }
+    return result;
+  }
+
+  override async createClaimAtomically(input: CreateClaimInput): Promise<CreateClaimResult> {
+    const result = await super.createClaimAtomically(input);
+    if (result.ok) {
+      this.flushToDisk();
+    }
+    return result;
+  }
+
+  override async resolveClaimAtomically(input: ResolveClaimInput): Promise<ResolveClaimResult> {
+    const result = await super.resolveClaimAtomically(input);
+    if (result.ok) {
+      this.flushToDisk();
+    }
+    return result;
   }
 }
 
@@ -1078,14 +1202,24 @@ export class PostgresRepository implements Repository {
   }
 
   async markBatchRecalled(brand: string, batchId: string, reasonHash: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE batches SET recalled = TRUE, recall_reason_hash = $3 WHERE brand = $1 AND batch_id = $2`,
-      [brand, batchId, reasonHash],
-    );
-    await this.pool.query(
-      `UPDATE units SET status = 'Recalled', updated_at = NOW() WHERE brand = $1 AND batch_id = $2 AND status = 'Active'`,
-      [brand, batchId],
-    );
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE batches SET recalled = TRUE, recall_reason_hash = $3 WHERE brand = $1 AND batch_id = $2`,
+        [brand, batchId, reasonHash],
+      );
+      await client.query(
+        `UPDATE units SET status = 'Recalled', updated_at = NOW() WHERE brand = $1 AND batch_id = $2 AND status = 'Active'`,
+        [brand, batchId],
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async upsertUnit(unit: UnitRecord): Promise<void> {
@@ -1209,23 +1343,32 @@ export class PostgresRepository implements Repository {
   }
 
   async recordScan(unitId: string, ipHash: string, uaHash: string): Promise<number> {
-    await this.pool.query(
-      `INSERT INTO scans (unit_id, ip_hash, ua_hash) VALUES ($1, $2, $3)`,
+    const res = await this.pool.query(
+      `WITH inserted AS (
+         INSERT INTO scans (unit_id, ip_hash, ua_hash)
+         VALUES ($1, $2, $3)
+         RETURNING 1
+       ),
+       updated AS (
+         UPDATE units
+         SET scan_count = scan_count + 1, updated_at = NOW()
+         WHERE unit_id = $1
+         RETURNING scan_count
+       )
+       SELECT COALESCE(
+         (SELECT scan_count FROM updated),
+         (SELECT COUNT(*)::bigint + (SELECT COUNT(*) FROM inserted) FROM scans WHERE unit_id = $1)
+       ) AS total`,
       [unitId, ipHash, uaHash],
     );
-    await this.pool.query(
-      `UPDATE units SET scan_count = scan_count + 1 WHERE unit_id = $1`,
-      [unitId],
-    );
-    const countRes = await this.pool.query(
-      `SELECT COUNT(*)::bigint AS total FROM scans WHERE unit_id = $1`,
-      [unitId],
-    );
-    return Number(countRes.rows[0]?.total ?? 1);
+    return Number(res.rows[0]?.total ?? 1);
   }
 
-  async appendEvent(event: UnitEventRecord): Promise<void> {
-    await this.pool.query(
+  private async insertEventWithSideEffects(
+    client: pg.PoolClient,
+    event: UnitEventRecord,
+  ): Promise<void> {
+    await client.query(
       `INSERT INTO unit_events (id, unit_id, brand, batch_id, type, data, ledger, tx_hash, finalized, created_at)
        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
        ON CONFLICT (id) DO UPDATE SET finalized = EXCLUDED.finalized`,
@@ -1242,6 +1385,85 @@ export class PostgresRepository implements Repository {
         event.createdAt,
       ],
     );
+
+    if (!event.unitId) return;
+
+    if (event.type === "unit_activated") {
+      await client.query(
+        `INSERT INTO unit_provenance_edges (id, unit_id, from_node, to_node, transition_type, tx_hash, block_time)
+         VALUES ($1, $2, $3, $4, 'UnitActivated', $5, $6)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          `${event.id}:UnitActivated`,
+          event.unitId,
+          String(event.data.brand ?? event.brand ?? ""),
+          String(event.data.owner ?? ""),
+          event.txHash,
+          event.createdAt,
+        ],
+      );
+    } else if (event.type === "unit_transferred") {
+      const fromAccount = String(event.data.from ?? "");
+      const toAccount = String(event.data.to ?? "");
+      await client.query(
+        `INSERT INTO unit_provenance_edges (id, unit_id, from_node, to_node, transition_type, tx_hash, block_time)
+         VALUES ($1, $2, $3, $4, 'UnitTransferred', $5, $6)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          `${event.id}:UnitTransferred`,
+          event.unitId,
+          fromAccount,
+          toAccount,
+          event.txHash,
+          event.createdAt,
+        ],
+      );
+      await client.query(
+        `INSERT INTO unit_transfers (id, unit_id, from_account, to_account, ledger, tx_hash, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (id, ledger) DO NOTHING`,
+        [
+          event.id,
+          event.unitId,
+          fromAccount,
+          toAccount,
+          event.ledger,
+          event.txHash,
+          event.createdAt,
+        ],
+      );
+    } else if (event.type === "claim_resolved" && event.data.outcome === "Replaced") {
+      const unitRes = await client.query(`SELECT owner FROM units WHERE unit_id = $1`, [
+        event.unitId,
+      ]);
+      const fromNode = String(unitRes.rows[0]?.owner ?? "");
+      await client.query(
+        `INSERT INTO unit_provenance_edges (id, unit_id, from_node, to_node, transition_type, tx_hash, block_time)
+         VALUES ($1, $2, $3, 'RETIRED', 'UnitRetired', $4, $5)
+         ON CONFLICT (id) DO NOTHING`,
+        [
+          `${event.id}:UnitRetired`,
+          event.unitId,
+          fromNode,
+          event.txHash,
+          event.createdAt,
+        ],
+      );
+    }
+  }
+
+  async appendEvent(event: UnitEventRecord): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await this.insertEventWithSideEffects(client, event);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
