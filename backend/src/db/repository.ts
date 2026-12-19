@@ -396,6 +396,8 @@ export class InMemoryRepository implements Repository {
   protected readonly scans = new Map<string, number>();
   protected readonly passkeyWallets = new Map<string, PasskeyWalletRecord>();
   protected readonly provenanceEdges = new Map<string, ProvenanceEdgeRecord>();
+  protected readonly nfcTags = new Map<string, NfcTagRecord>();
+  protected readonly apiKeys = new Map<string, ApiKeyRecord>();
 
   async upsertBrand(brand: BrandRecord): Promise<void> {
     this.brands.set(brand.address, { ...brand });
