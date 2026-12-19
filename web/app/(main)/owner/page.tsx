@@ -40,7 +40,6 @@ export default function OwnerPortalPage() {
   const [transferExpiresAt, setTransferExpiresAt] = useState<number | null>(null);
   const [redeemUnitId, setRedeemUnitId] = useState("");
   const [redeemCode, setRedeemCode] = useState("");
-  const [serviceCenterAddr, setServiceCenterAddr] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [selectedCertUnit, setSelectedCertUnit] = useState<OwnedProductItem | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -185,50 +184,6 @@ export default function OwnerPortalPage() {
       `Submitted sponsored redeem_transfer for unit ${redeemUnitId.slice(0, 12)}... with one-time code.`,
     );
     setRedeemCode("");
-  }
-
-  async function handleFileClaim(unitId: string) {
-    if (!serviceCenterAddr.trim()) {
-      setFeedback("Enter an authorized service center Stellar address first.");
-      return;
-    }
-    if (session?.token) {
-      try {
-        const signedTxXdr = await signContractAction("file_claim");
-        const res = await fetch(`${PUBLIC_CONFIG.apiUrl}/v1/claims`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${session.token}`,
-          },
-          body: JSON.stringify({
-            unitId,
-            serviceCenter: serviceCenterAddr.trim(),
-            ...(signedTxXdr ? { signedTxXdr } : {}),
-          }),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            claimId: number;
-            sponsoredTxHash?: string;
-          };
-          setFeedback(
-            `Signed & filed warranty claim #${data.claimId} on-chain for service center ${serviceCenterAddr.slice(0, 10)}...${
-              data.sponsoredTxHash ? ` [Tx: ${data.sponsoredTxHash.slice(0, 12)}...]` : ""
-            }`,
-          );
-          return;
-        }
-        const err = (await res.json()) as { error?: string };
-        setFeedback(`Claim failed: ${err.error ?? res.statusText}`);
-        return;
-      } catch {
-        // Offline fallback
-      }
-    }
-    setFeedback(
-      `Warranty claim submitted for unit ${unitId.slice(0, 12)}... to service center ${serviceCenterAddr.slice(0, 10)}...`,
-    );
   }
 
   return (
@@ -381,6 +336,15 @@ export default function OwnerPortalPage() {
           </button>
         </form>
       </div>
+
+      <WarrantyClaimForm
+        units={products}
+        onClaimSubmitted={(result) =>
+          setFeedback(
+            `Filed warranty claim #${result.claimId} (Evidence SHA-256: ${result.reportHash.slice(0, 14)}...)`,
+          )
+        }
+      />
 
       {selectedCertUnit && (
         <WarrantyCertificate
