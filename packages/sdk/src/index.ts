@@ -7,3 +7,4 @@ export * from "./webauthn.js";
 
 export * from "./errors.js";
 export * from "./ingestion.js";
+export * from "./nfc.js";
