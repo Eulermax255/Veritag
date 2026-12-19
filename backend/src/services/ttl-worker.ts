@@ -138,8 +138,8 @@ export class TtlMaintenanceWorker {
     }
 
     const report: TtlSweepReport = {
-      batchesChecked: batches.length,
-      unitsChecked: units.length,
+      batchesChecked,
+      unitsChecked,
       batchesBumped,
       unitsBumped,
       skipped,

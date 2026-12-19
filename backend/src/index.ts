@@ -17,7 +17,7 @@ import { TtlMaintenanceWorker } from "./services/ttl-worker.js";
 const telemetry = initTelemetry();
 const config = loadConfig();
 
-function selectRepository(): Repository {
+async function selectRepository(): Promise<Repository> {
   if (process.env.USE_IN_MEMORY_DB === "true") {
     return new InMemoryRepository();
   }
@@ -80,5 +80,7 @@ function handleShutdown(signal: NodeJS.Signals): void {
   });
 }
 
-process.on("SIGTERM", () => handleShutdown("SIGTERM"));
-process.on("SIGINT", () => handleShutdown("SIGINT"));
+main().catch((err) => {
+  console.error("Failed to start Veritag backend:", err);
+  process.exit(1);
+});
