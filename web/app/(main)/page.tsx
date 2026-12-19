@@ -1,0 +1,149 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
+import { QrScanner } from "@/components/QrScanner";
+import { useI18n } from "@/lib/i18n";
+
+const DEMO_BRAND = "GB7TAYRUZGE6TVT7NHP5SMIZRNQA6PLM423EYISAOAP3MKYIQMVYP2JO";
+const DEMO_BATCH = "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b";
+
+const PRESETS = [
+  {
+    label: "Authentic · Unclaimed",
+    serial: "CH-2026-000101",
+    badgeClass: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200",
+  },
+  {
+    label: "Authentic · Active Warranty",
+    serial: "CH-2026-ACTIVE-04",
+    badgeClass: "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-200",
+  },
+  {
+    label: "Duplicate Claim Warning",
+    serial: "CH-2026-DUP-88",
+    badgeClass: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200",
+  },
+  {
+    label: "Safety Recalled Batch",
+    serial: "CH-2026-RECALL-19",
+    badgeClass: "bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200",
+  },
+  {
+    label: "Counterfeit / Unknown",
+    serial: "FAKE-000999",
+    badgeClass: "bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200",
+  },
+];
+
+export default function HomePage() {
+  const router = useRouter();
+  const { t } = useI18n();
+  const [brand, setBrand] = useState(DEMO_BRAND);
+  const [batch, setBatch] = useState(DEMO_BATCH);
+  const [serial, setSerial] = useState("CH-2026-000101");
+
+  function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!brand.trim() || !batch.trim() || !serial.trim()) return;
+    router.push(
+      `/v/${encodeURIComponent(brand.trim())}/${encodeURIComponent(batch.trim())}/${encodeURIComponent(serial.trim())}`,
+    );
+  }
+
+  return (
+    <div className="mx-auto max-w-6xl px-3 py-8 sm:px-6 sm:py-12">
+      <div className="grid gap-8 lg:grid-cols-12 lg:items-start">
+        <div className="lg:col-span-7 space-y-5 sm:space-y-6">
+          <div className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">
+            {t("verification.heroBadge")}
+          </div>
+          <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 sm:text-5xl">
+            {t("verification.heroTitle")}
+          </h1>
+          <p className="text-base leading-relaxed text-slate-600 sm:text-lg">
+            {t("verification.heroSubtitle")}
+          </p>
+
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              {t("verification.demosLabel")}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {PRESETS.map((p) => (
+                <Link
+                  key={p.serial}
+                  href={`/v/${DEMO_BRAND}/${DEMO_BATCH}/${p.serial}`}
+                  className={`rounded-full px-3 py-1.5 text-xs font-semibold transition hover:opacity-80 ${p.badgeClass}`}
+                >
+                  {p.label} →
+                </Link>
+              ))}
+            </div>
+          </div>
+
+          <QrScanner />
+        </div>
+
+        <div className="lg:col-span-5">
+          <form
+            onSubmit={handleSubmit}
+            className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-4 dark:border-slate-800 dark:bg-slate-900 sm:p-6"
+          >
+            <h2 className="text-base font-bold text-slate-900 sm:text-lg">
+              {t("verification.formTitle")}
+            </h2>
+            <p className="text-xs text-slate-500">{t("verification.formSubtitle")}</p>
+
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-600">
+                {t("verification.brandAddressLabel")}
+              </label>
+              <input
+                type="text"
+                value={brand}
+                onChange={(e) => setBrand(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+              <p className="mt-0.5 truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                {brand.slice(0, 6)}...{brand.slice(-4)}
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-600">
+                {t("verification.batchIdLabel")}
+              </label>
+              <input
+                type="text"
+                value={batch}
+                onChange={(e) => setBatch(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-600">
+                {t("verification.serialLabel")}
+              </label>
+              <input
+                type="text"
+                value={serial}
+                onChange={(e) => setSerial(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-blue-700 dark:hover:bg-blue-500"
+            >
+              {t("verification.verifyButton")}
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
