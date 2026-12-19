@@ -130,9 +130,34 @@ export class InMemoryIndexerWriter implements IndexerWriter {
     { credentialIds: Set<string>; recoveryAddress: string | null; deployed: boolean }
   >();
   public readonly brands = new Map<string, { domain: string; verified: boolean }>();
+  public readonly serviceCenters = new Map<
+    string,
+    { brand: string; serviceCenter: string; authorized: boolean; tier?: number }
+  >();
+  public readonly brandProposals = new Map<
+    string,
+    {
+      brand: string;
+      proposalId: number;
+      caller?: string;
+      action: unknown;
+      executed: boolean;
+      approvals: string[];
+    }
+  >();
   public readonly batches = new Map<
     string,
-    { merkleRoot: string; warrantyMonths: number; unitCount: number; recalled: boolean }
+    {
+      merkleRoot: string;
+      warrantyMonths: number;
+      unitCount: number;
+      recalled: boolean;
+      metadataCid?: string;
+      frozen?: boolean;
+      maxTransfers?: number | null;
+      recallSeverity?: number;
+      noticeHash?: string;
+    }
   >();
   public readonly units = new Map<
     string,
@@ -144,6 +169,7 @@ export class InMemoryIndexerWriter implements IndexerWriter {
       warrantyExpiry: number;
       claimsUsed: number;
       duplicateAttempts: number;
+      transferCount?: number;
     }
   >();
   public readonly claims = new Map<
@@ -194,6 +220,14 @@ export class InMemoryIndexerWriter implements IndexerWriter {
   }
 
   async applyEvent(event: DecodedEvent, finalized: boolean): Promise<{ applied: boolean }> {
+    return this.applyEventInternal(event, finalized, false);
+  }
+
+  private async applyEventInternal(
+    event: DecodedEvent,
+    finalized: boolean,
+    suppressAlerts: boolean,
+  ): Promise<{ applied: boolean }> {
     const existing = this.events.get(event.id);
     if (existing) {
       if (finalized && !existing.finalized) {
@@ -213,14 +247,96 @@ export class InMemoryIndexerWriter implements IndexerWriter {
         this.brands.set(event.brand, { domain: prev?.domain ?? "", verified: true });
         break;
       }
+      case "brand_action_proposed":
+        this.brandProposals.set(`${event.brand}:${event.proposalId}`, {
+          brand: event.brand,
+          proposalId: event.proposalId,
+          caller: event.caller,
+          action: event.action,
+          executed: false,
+          approvals: [],
+        });
+        break;
+      case "brand_action_executed": {
+        const key = `${event.brand}:${event.proposalId}`;
+        const prev = this.brandProposals.get(key);
+        this.brandProposals.set(key, {
+          brand: event.brand,
+          proposalId: event.proposalId,
+          caller: prev?.caller,
+          action: event.action,
+          executed: true,
+          approvals: event.approvals,
+        });
+        break;
+      }
+      case "service_center_registered": {
+        const key = `${event.brand}:${event.serviceCenter}`;
+        const prev = this.serviceCenters.get(key);
+        this.serviceCenters.set(key, {
+          brand: event.brand,
+          serviceCenter: event.serviceCenter,
+          authorized: event.authorized,
+          ...(prev?.tier !== undefined ? { tier: prev.tier } : {}),
+        });
+        break;
+      }
+      case "service_center_revoked": {
+        const key = `${event.brand}:${event.serviceCenter}`;
+        const prev = this.serviceCenters.get(key);
+        this.serviceCenters.set(key, {
+          brand: event.brand,
+          serviceCenter: event.serviceCenter,
+          authorized: false,
+          ...(prev?.tier !== undefined ? { tier: prev.tier } : {}),
+        });
+        break;
+      }
+      case "service_center_tier_updated": {
+        const key = `${event.brand}:${event.serviceCenter}`;
+        const prev = this.serviceCenters.get(key);
+        this.serviceCenters.set(key, {
+          brand: event.brand,
+          serviceCenter: event.serviceCenter,
+          authorized: prev?.authorized ?? true,
+          tier: event.newTier,
+        });
+        break;
+      }
       case "batch_committed":
         this.batches.set(`${event.brand}:${event.batchId}`, {
           merkleRoot: event.root,
           warrantyMonths: event.warrantyMonths,
           unitCount: event.unitCount,
           recalled: false,
+          frozen: false,
+          ...(event.metadataCid !== undefined ? { metadataCid: event.metadataCid } : {}),
         });
         break;
+      case "batch_frozen": {
+        const key = `${event.brand}:${event.batchId}`;
+        const prev = this.batches.get(key);
+        if (prev) {
+          this.batches.set(key, { ...prev, frozen: true });
+        }
+        break;
+      }
+      case "batch_unfrozen": {
+        const key = `${event.brand}:${event.batchId}`;
+        const prev = this.batches.get(key);
+        if (prev) {
+          this.batches.set(key, { ...prev, frozen: false });
+        }
+        break;
+      }
+      case "batch_transfer_limit_updated": {
+        const key = `${event.brand}:${event.batchId}`;
+        const prev = this.batches.get(key);
+        if (prev) {
+          this.batches.set(key, { ...prev, maxTransfers: event.maxTransfers });
+        }
+        break;
+      }
       case "unit_activated":
         this.units.set(event.unitId, {
           brand: event.brand,
@@ -230,6 +346,7 @@ export class InMemoryIndexerWriter implements IndexerWriter {
           warrantyExpiry: event.warrantyExpiry,
           claimsUsed: 0,
           duplicateAttempts: 0,
+          transferCount: 0,
         });
         this.provenanceEdges.push({
           id: `${event.id}:UnitActivated`,
@@ -241,6 +358,13 @@ export class InMemoryIndexerWriter implements IndexerWriter {
           blockTime: event.createdAt,
         });
         break;
+      case "warranty_extended": {
+        const u = this.units.get(event.unitId);
+        if (u) {
+          this.units.set(event.unitId, { ...u, warrantyExpiry: event.newWarrantyEnd });
+        }
+        break;
+      }
       case "duplicate_attempt": {
         const u = this.units.get(event.unitId);
         if (u) {
@@ -251,7 +375,11 @@ export class InMemoryIndexerWriter implements IndexerWriter {
       case "unit_transferred": {
         const u = this.units.get(event.unitId);
         if (u) {
-          this.units.set(event.unitId, { ...u, owner: event.to });
+          this.units.set(event.unitId, {
+            ...u,
+            owner: event.to,
+            transferCount: event.transferCount ?? (u.transferCount ?? 0) + 1,
+          });
         }
         this.provenanceEdges.push({
           id: `${event.id}:UnitTransferred`,
@@ -311,11 +439,32 @@ export class InMemoryIndexerWriter implements IndexerWriter {
         }
         break;
       }
+      case "unit_retired": {
+        const u = this.units.get(event.unitId);
+        if (u) {
+          this.units.set(event.unitId, { ...u, status: "Retired" });
+        }
+        this.provenanceEdges.push({
+          id: `${event.id}:UnitRetired`,
+          unitId: event.unitId,
+          fromNode: u?.owner ?? event.caller,
+          toNode: "RETIRED",
+          transitionType: "UnitRetired",
+          txHash: event.txHash,
+          blockTime: event.createdAt,
+        });
+        break;
+      }
       case "batch_recalled": {
         const key = `${event.brand}:${event.batchId}`;
         const prev = this.batches.get(key);
         if (prev) {
-          this.batches.set(key, { ...prev, recalled: true });
+          this.batches.set(key, {
+            ...prev,
+            recalled: true,
+            ...(event.severity !== undefined ? { recallSeverity: event.severity } : {}),
+            ...(event.noticeHash !== undefined ? { noticeHash: event.noticeHash } : {}),
+          });
         }
         for (const [uid, u] of this.units.entries()) {
           if (u.brand === event.brand && u.batchId === event.batchId && u.status === "Active") {
@@ -324,7 +473,6 @@ export class InMemoryIndexerWriter implements IndexerWriter {
         }
         break;
       }
-      case "service_center_registered":
       case "transfer_offered":
       case "transfer_cancelled":
       case "batch_frozen":
@@ -381,6 +529,36 @@ export class InMemoryIndexerWriter implements IndexerWriter {
     }
 
     return { applied: true };
+  }
+
+  async rollbackUnfinalizedFrom(ledger: number): Promise<number> {
+    let removed = 0;
+    const remaining: Array<{ event: DecodedEvent; finalized: boolean }> = [];
+    for (const entry of this.events.values()) {
+      if (!entry.finalized && entry.event.ledger >= ledger) {
+        removed++;
+      } else {
+        remaining.push(entry);
+      }
+    }
+    if (removed === 0) return 0;
+
+    remaining.sort((a, b) => a.event.ledger - b.event.ledger);
+
+    this.events.clear();
+    this.deployedAccounts.clear();
+    this.brands.clear();
+    this.serviceCenters.clear();
+    this.brandProposals.clear();
+    this.batches.clear();
+    this.units.clear();
+    this.claims.clear();
+    this.provenanceEdges.length = 0;
+
+    for (const entry of remaining) {
+      await this.applyEventInternal(entry.event, entry.finalized, true);
+    }
+    return removed;
   }
 
   async finalizeEventsUpTo(confirmedLedger: number, minLedger = 0): Promise<number> {
@@ -853,7 +1031,9 @@ export class PostgresIndexerWriter implements IndexerWriter {
             "SELECT b.domain FROM units u JOIN brands b ON u.brand = b.address WHERE u.unit_id = $1",
             [event.unitId],
           );
-          ctx.brandDomain = dr.rows[0]?.domain as string | undefined;
+          for (const row of remaining.rows as Array<{ data: DecodedEvent }>) {
+            await this.applyProjection(client, row.data);
+          }
         }
         await this.alerts.dispatchAlert(event as DecodedRegistryEvent, ctx);
       }

@@ -48,18 +48,21 @@ export class RpcEventsProvider implements SorobanEventsProvider {
         : params.contractId
           ? [params.contractId]
           : [];
-    const latest = await this.server.getLatestLedger();
-    const requestParams: rpc.Server.GetEventsRequest = params.cursor
-      ? {
-          cursor: params.cursor,
-          filters: [{ type: "contract", contractIds: ids }],
-          limit: params.limit ?? 100,
-        }
-      : {
-          startLedger: params.startLedger ?? Math.max(1, latest.sequence - 1000),
-          filters: [{ type: "contract", contractIds: ids }],
-          limit: params.limit ?? 100,
-        };
+    const limit = params.limit ?? 100;
+    const filters: rpc.Api.EventFilter[] = [{ type: "contract", contractIds: ids }];
+    let requestParams: rpc.Server.GetEventsRequest;
+    if (params.cursor) {
+      requestParams = { cursor: params.cursor, filters, limit };
+    } else if (params.startLedger !== undefined) {
+      requestParams = { startLedger: params.startLedger, filters, limit };
+    } else {
+      const latest = await this.server.getLatestLedger();
+      requestParams = {
+        startLedger: Math.max(1, latest.sequence - 1000),
+        filters,
+        limit,
+      };
+    }
 
     const res = await this.server.getEvents(requestParams);
     const events: RawSorobanEvent[] = res.events.map((ev) => ({
@@ -92,6 +95,7 @@ export interface IndexerPollerOptions {
   poisonPillPolicy?: PoisonPillPolicy;
   confirmationLedgers?: number;
   batchLimit?: number;
+  onLedgerGap?: (gap: LedgerGap) => void | Promise<void>;
 }
 
 export interface IndexerHealthStatus {
@@ -125,6 +129,8 @@ export class IndexerPoller {
   private readonly poisonPillPolicy: PoisonPillPolicy;
   private readonly confirmationLedgers: number;
   private readonly batchLimit: number;
+  private readonly onLedgerGap?: (gap: LedgerGap) => void | Promise<void>;
+  private readonly unfinalizedByLedger = new Map<number, Map<string, string>>();
   private latestNetworkLedger: number | null = null;
   private currentLedger = 0;
   private lastPollError: string | null = null;
@@ -148,6 +154,7 @@ export class IndexerPoller {
     this.poisonPillPolicy = options.poisonPillPolicy ?? "dead-letter";
     this.confirmationLedgers = options.confirmationLedgers ?? 2;
     this.batchLimit = options.batchLimit ?? 100;
+    this.onLedgerGap = options.onLedgerGap;
   }
 
   getWatchedContractIds(): string[] {
@@ -195,6 +202,178 @@ export class IndexerPoller {
       lastPollError: this.lastPollError,
       watchedContracts: this.watchedContracts.size,
     };
+  }
+
+  private async fetchWithRetentionRecovery(
+    contractIds: string[],
+    cursor?: string,
+    startLedger?: number,
+  ): Promise<{ page: EventPageResponse; usedStartLedger?: number }> {
+    try {
+      const page = await this.provider.fetchEvents({
+        contractId: contractIds[0],
+        contractIds,
+        cursor: cursor || undefined,
+        startLedger: cursor ? undefined : startLedger,
+        limit: this.batchLimit,
+      });
+      return { page, usedStartLedger: cursor ? undefined : startLedger };
+    } catch (err) {
+      if (!isCursorOrRetentionError(err)) {
+        throw err;
+      }
+
+      if (cursor && startLedger !== undefined) {
+        try {
+          const fallbackPage = await this.provider.fetchEvents({
+            contractId: contractIds[0],
+            contractIds,
+            startLedger,
+            limit: this.batchLimit,
+          });
+          return { page: fallbackPage, usedStartLedger: startLedger };
+        } catch (fallbackErr) {
+          if (!isCursorOrRetentionError(fallbackErr)) {
+            throw fallbackErr;
+          }
+        }
+      }
+
+      const recoveredPage = await this.provider.fetchEvents({
+        contractId: contractIds[0],
+        contractIds,
+        limit: this.batchLimit,
+      });
+      if (this.onLedgerGap && startLedger !== undefined) {
+        const resumedLedger = recoveredPage.events[0]?.ledger ?? recoveredPage.latestLedger;
+        const toLedger = Math.max(startLedger, resumedLedger - 1);
+        await this.onLedgerGap({
+          fromLedger: startLedger,
+          toLedger,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return { page: recoveredPage, usedStartLedger: undefined };
+    }
+  }
+
+  private detectReorgLedger(
+    pages: EventPageResponse[],
+    usedStartLedger?: number,
+  ): number | null {
+    if (this.unfinalizedByLedger.size === 0 || pages.length === 0) {
+      return null;
+    }
+
+    const latestPage = pages[pages.length - 1]!;
+    if (
+      this.latestNetworkLedger !== null &&
+      latestPage.latestLedger < this.latestNetworkLedger
+    ) {
+      return latestPage.latestLedger;
+    }
+
+    const allEvents = pages.flatMap((p) => p.events);
+    const eventsByLedger = new Map<number, Map<string, string>>();
+    let minPageLedger = Infinity;
+    let maxPageLedger = -Infinity;
+
+    for (const ev of allEvents) {
+      minPageLedger = Math.min(minPageLedger, ev.ledger);
+      maxPageLedger = Math.max(maxPageLedger, ev.ledger);
+      let map = eventsByLedger.get(ev.ledger);
+      if (!map) {
+        map = new Map();
+        eventsByLedger.set(ev.ledger, map);
+      }
+      map.set(ev.id, ev.txHash);
+    }
+
+    let earliestDivergence: number | null = null;
+    const checkStart = usedStartLedger ?? minPageLedger;
+
+    for (const [ledger, expected] of this.unfinalizedByLedger.entries()) {
+      const seen = eventsByLedger.get(ledger);
+      if (usedStartLedger !== undefined && ledger >= usedStartLedger && ledger <= latestPage.latestLedger) {
+        if (!seen) {
+          earliestDivergence =
+            earliestDivergence === null ? ledger : Math.min(earliestDivergence, ledger);
+          continue;
+        }
+      } else if (!seen) {
+        continue;
+      }
+
+      if (ledger < checkStart) continue;
+
+      for (const [evId, expectedHash] of expected.entries()) {
+        const actualHash = seen.get(evId);
+        const canDetectMissing = usedStartLedger !== undefined || ledger > minPageLedger;
+        if (actualHash === undefined) {
+          if (canDetectMissing) {
+            earliestDivergence =
+              earliestDivergence === null ? ledger : Math.min(earliestDivergence, ledger);
+            break;
+          }
+        } else if (actualHash !== expectedHash) {
+          earliestDivergence =
+            earliestDivergence === null ? ledger : Math.min(earliestDivergence, ledger);
+          break;
+        }
+      }
+    }
+
+    return earliestDivergence;
+  }
+
+  private recordUnfinalizedEvent(ev: RawSorobanEvent, confirmedCutoff: number): void {
+    if (ev.ledger <= confirmedCutoff) return;
+    let map = this.unfinalizedByLedger.get(ev.ledger);
+    if (!map) {
+      map = new Map();
+      this.unfinalizedByLedger.set(ev.ledger, map);
+    }
+    map.set(ev.id, ev.txHash);
+  }
+
+  private pruneFinalizedTracking(confirmedCutoff: number): void {
+    for (const ledger of this.unfinalizedByLedger.keys()) {
+      if (ledger <= confirmedCutoff) {
+        this.unfinalizedByLedger.delete(ledger);
+      }
+    }
+  }
+
+  private async drainPages(
+    contractIds: string[],
+    initialCursor?: string,
+    initialStartLedger?: number,
+  ): Promise<{ pages: EventPageResponse[]; usedStartLedger?: number }> {
+    const first = await this.fetchWithRetentionRecovery(
+      contractIds,
+      initialCursor,
+      initialStartLedger,
+    );
+    const pages: EventPageResponse[] = [first.page];
+    let current = first.page;
+    let prevCursor = initialCursor;
+
+    while (
+      current.events.length === this.batchLimit &&
+      current.cursor &&
+      current.cursor !== prevCursor
+    ) {
+      prevCursor = current.cursor;
+      current = await this.provider.fetchEvents({
+        contractId: contractIds[0],
+        contractIds,
+        cursor: current.cursor,
+        limit: this.batchLimit,
+      });
+      pages.push(current);
+    }
+
+    return { pages, usedStartLedger: first.usedStartLedger };
   }
 
   /**
@@ -369,7 +548,7 @@ export class IndexerPoller {
 
   /**
    * Executes one idempotent poll cycle, decoding events, updating database projections,
-   * advancing the saved cursor, and promoting confirmed events to finalized.
+   * detecting unfinalized reorgs, advancing the saved cursor, and promoting confirmed events to finalized.
    */
   async pollOnce(): Promise<{ fetched: number; applied: number; finalized: number }> {
     const startedAt = Date.now();
@@ -381,27 +560,32 @@ export class IndexerPoller {
       this.currentLedger = cursorState.lastLedger;
 
       const contractIds = this.getWatchedContractIds();
-      let page: EventPageResponse;
-      try {
-        page = await this.provider.fetchEvents({
-          contractId: contractIds[0],
-          contractIds,
-          cursor: cursorState.lastCursor || undefined,
-          startLedger: cursorState.lastCursor ? undefined : Math.max(1, cursorState.lastLedger),
-          limit: this.batchLimit,
-        });
-      } catch {
-        // Handle RPC retention window cursor expiration by falling back to startLedger
-        page = await this.provider.fetchEvents({
-          contractId: contractIds[0],
-          contractIds,
-          startLedger: Math.max(1, cursorState.lastLedger),
-          limit: this.batchLimit,
-        });
+      const initialStart = Math.max(1, cursorState.lastLedger);
+      let { pages, usedStartLedger } = await this.drainPages(
+        contractIds,
+        cursorState.lastCursor || undefined,
+        initialStart,
+      );
+
+      const reorgLedger = this.detectReorgLedger(pages, usedStartLedger);
+      if (reorgLedger !== null) {
+        await this.writer.rollbackUnfinalizedFrom(reorgLedger);
+        for (const ledger of this.unfinalizedByLedger.keys()) {
+          if (ledger >= reorgLedger) {
+            this.unfinalizedByLedger.delete(ledger);
+          }
+        }
+        if (usedStartLedger === undefined || usedStartLedger > reorgLedger) {
+          const refetched = await this.drainPages(contractIds, undefined, reorgLedger);
+          pages = refetched.pages;
+          usedStartLedger = refetched.usedStartLedger;
+        }
       }
 
-      this.latestNetworkLedger = page.latestLedger;
-      const confirmedCutoff = page.latestLedger - this.confirmationLedgers;
+      const lastPage = pages[pages.length - 1]!;
+      this.latestNetworkLedger = lastPage.latestLedger;
+      const confirmedCutoff = lastPage.latestLedger - this.confirmationLedgers;
+      let totalFetched = 0;
       let appliedCount = 0;
       let highestLedger = cursorState.lastLedger;
 
@@ -428,6 +612,7 @@ export class IndexerPoller {
       }
 
       const newlyFinalized = await this.writer.finalizeEventsUpTo(confirmedCutoff);
+      this.pruneFinalizedTracking(confirmedCutoff);
 
       this.currentLedger = nextLedger;
       this.lastPollError = null;
